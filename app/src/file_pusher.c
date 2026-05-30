@@ -1,13 +1,43 @@
 #include "file_pusher.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "adb/adb.h"
+#include "control_msg.h"
+#include "controller.h"
 #include "util/log.h"
 
 #define DEFAULT_PUSH_TARGET "/sdcard/Download/"
+
+static const char *
+basename_of(const char *path) {
+    const char *sep = strrchr(path, '/');
+#ifdef _WIN32
+    const char *bsl = strrchr(path, '\\');
+    if (bsl && (!sep || bsl > sep)) {
+        sep = bsl;
+    }
+#endif
+    return sep ? sep + 1 : path;
+}
+
+static char *
+build_remote_path(const char *target, const char *local_file) {
+    const char *base = basename_of(local_file);
+    size_t target_len = strlen(target);
+    bool needs_sep = target_len == 0 || target[target_len - 1] != '/';
+    size_t total = target_len + (needs_sep ? 1 : 0) + strlen(base) + 1;
+    char *result = malloc(total);
+    if (!result) {
+        LOG_OOM();
+        return NULL;
+    }
+    snprintf(result, total, "%s%s%s", target, needs_sep ? "/" : "", base);
+    return result;
+}
 
 static void
 sc_file_pusher_request_destroy(struct sc_file_pusher_request *req) {
@@ -16,8 +46,10 @@ sc_file_pusher_request_destroy(struct sc_file_pusher_request *req) {
 
 bool
 sc_file_pusher_init(struct sc_file_pusher *fp, const char *serial,
-                    const char *push_target) {
+                    const char *push_target,
+                    struct sc_controller *controller) {
     assert(serial);
+    assert(controller);
 
     sc_vecdeque_init(&fp->queue);
 
@@ -54,6 +86,7 @@ sc_file_pusher_init(struct sc_file_pusher *fp, const char *serial,
     fp->stopped = false;
 
     fp->push_target = push_target ? push_target : DEFAULT_PUSH_TARGET;
+    fp->controller = controller;
 
     return true;
 }
@@ -116,9 +149,6 @@ run_file_pusher(void *data) {
     const char *serial = fp->serial;
     assert(serial);
 
-    const char *push_target = fp->push_target;
-    assert(push_target);
-
     for (;;) {
         sc_mutex_lock(&fp->mutex);
         while (!fp->stopped && sc_vecdeque_is_empty(&fp->queue)) {
@@ -144,11 +174,22 @@ run_file_pusher(void *data) {
             }
         } else {
             LOGI("Pushing %s...", req.file);
-            bool ok = sc_adb_push(intr, serial, req.file, push_target, 0);
+            bool ok = sc_adb_push(intr, serial, req.file, fp->push_target, 0);
             if (ok) {
-                LOGI("%s successfully pushed to %s", req.file, push_target);
+                LOGI("%s successfully pushed to %s", req.file, fp->push_target);
+                char *remote = build_remote_path(fp->push_target, req.file);
+                if (remote) {
+                    struct sc_control_msg msg;
+                    msg.type = SC_CONTROL_MSG_TYPE_SCAN_FILE;
+                    msg.scan_file.path = remote; // ownership transferred
+                    if (!sc_controller_push_msg(fp->controller, &msg)) {
+                        LOGW("Could not request MediaStore scan for %s",
+                             remote);
+                        free(remote);
+                    }
+                }
             } else {
-                LOGE("Failed to push %s to %s", req.file, push_target);
+                LOGE("Failed to push %s to %s", req.file, fp->push_target);
             }
         }
 
